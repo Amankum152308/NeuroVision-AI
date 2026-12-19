@@ -1,0 +1,12 @@
+{
+  "architecture": "MONAI 2D U-Net",
+  "spatial_dims": 2,
+  "input_channels": 1,
+  "output_classes": 2,
+  "input_size": [256, 256],
+  "channels": [16, 32, 64, 128],
+  "strides": [2, 2, 2],
+  "loss": ["DiceLoss", "CrossEntropyLoss"],
+  "checkpoint_path": "backend/models/best_model.pt",
+  "normalization": "1st-99th percentile per volume, clipped to [0, 1]"
+}
