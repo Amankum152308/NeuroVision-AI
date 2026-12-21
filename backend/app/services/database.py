@@ -124,6 +124,41 @@ def get_scan_file_path(path: Path, scan_id: str) -> str | None:
     return str(row["stored_path"]) if row else None
 
 
+def file_referenced_by_other_scan(path: Path, scan_id: str, file_path: Path) -> bool:
+    target = file_path.resolve()
+    with _connect(path) as connection:
+        rows = connection.execute(
+            """
+            SELECT stored_path AS file_path FROM scans WHERE id != ?
+            UNION ALL
+            SELECT mask_path AS file_path FROM inferences WHERE scan_id != ?
+            """,
+            (scan_id, scan_id),
+        ).fetchall()
+    for row in rows:
+        try:
+            if Path(row["file_path"]).resolve() == target:
+                return True
+        except (OSError, RuntimeError):
+            continue
+    return False
+
+
+def delete_scan_record(path: Path, scan_id: str) -> bool:
+    with _connect(path) as connection:
+        connection.execute("DELETE FROM inferences WHERE scan_id = ?", (scan_id,))
+        cursor = connection.execute("DELETE FROM scans WHERE id = ?", (scan_id,))
+        return cursor.rowcount == 1
+
+
+def set_scan_status(path: Path, scan_id: str, status: str, model_status: str) -> None:
+    with _connect(path) as connection:
+        connection.execute(
+            "UPDATE scans SET status = ?, model_status = ? WHERE id = ?",
+            (status, model_status, scan_id),
+        )
+
+
 def save_inference(path: Path, scan_id: str, inference: dict[str, Any], created_at: str) -> None:
     with _connect(path) as connection:
         connection.execute(

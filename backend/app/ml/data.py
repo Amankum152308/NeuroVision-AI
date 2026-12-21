@@ -16,14 +16,27 @@ def load_nifti_pair(root: Path, image_relative: str, mask_relative: str) -> tupl
         raise ValueError(f"Image and mask must have matching 3D shapes: {image_relative}")
     if not np.allclose(source_image.affine, source_mask.affine, rtol=0.0, atol=1e-4):
         raise ValueError(f"Image and mask affine geometry differ: {image_relative}")
+    image_spacing = nifti_spacing_mm(source_image)
+    mask_spacing = nifti_spacing_mm(source_mask)
+    if image_spacing is None or mask_spacing is None or not np.allclose(
+        image_spacing, mask_spacing, rtol=0.0, atol=1e-4
+    ):
+        raise ValueError(f"Image and mask must have matching known millimeter spacing: {image_relative}")
+
     image = nib.as_closest_canonical(source_image)
     mask = nib.as_closest_canonical(source_mask)
     image_data = np.asarray(image.dataobj, dtype=np.float32)
-    mask_data = np.asarray(mask.dataobj)
+    mask_data = np.asarray(mask.dataobj, dtype=np.float32)
+    if not np.isfinite(image_data).all() or not np.isfinite(mask_data).all():
+        raise ValueError(f"Image and mask must contain only finite voxel values: {image_relative}")
+    labels = np.unique(mask_data)
+    if not np.isin(labels, (0.0, 1.0)).all():
+        raise ValueError(f"Binary segmentation labels must be 0 or 1: {mask_relative}")
+
     spacing = nifti_spacing_mm(image)
     if spacing is None:
         raise ValueError(f"Image has unknown or invalid physical units: {image_relative}")
-    return normalize_volume(image_data), (mask_data > 0).astype(np.uint8), spacing
+    return normalize_volume(image_data), mask_data.astype(np.uint8), spacing
 
 
 def load_pairs(summary: dict[str, Any], dataset_root: Path, split: str) -> list[dict[str, Any]]:

@@ -9,9 +9,11 @@ See [IMPLEMENTATION_PLAN.md](./IMPLEMENTATION_PLAN.md) for phase status, validat
 - FastAPI stores scan history and inference records in local SQLite.
 - Upload accepts `.dcm`, `.nii`, `.nii.gz` and `.zip` up to 512 MB. DICOM/NIfTI metadata is returned without patient names or identifiers. ZIP archives are validated and listed; their contents are not extracted automatically.
 - MRI slice previews are available for individual DICOM images and 3D NIfTI files. NIfTI planes are reoriented to canonical orientation for display.
+- The segmentation pipeline uses a native PyTorch 3D U-Net. The local dataset workflow converts only `CLOSED_PLANAR` contours from a uniquely referenced `TV` RTSTRUCT ROI into binary NIfTI labels; source DICOM files are read-only.
+- Dataset preparation and training run in a single background worker. Training requires separate patient groups in train, validation, and test splits; test metrics are only produced by the separate evaluation command.
 - Reports contain safe metadata and only include segmentation volume after actual inference with a saved mask.
 - No trained checkpoint or downloaded imaging data is included. The dashboard shows no evaluation metrics until a real held-out test evaluation is saved.
-- The optional MONAI/PyTorch pipeline trains a 2D U-Net from validated, same-folder NIfTI image-mask pairs. DICOM-SEG conversion and pairing require a separate validated conversion step.
+- The optional PyTorch pipeline trains a native 3D U-Net from geometry-validated MRI and binary-label NIfTI pairs. RTSTRUCT `TV` contours can be prepared from the local DICOM dataset.
 - Three.js builds an interactive 3D surface only from a saved model-inference mask. Without a real mask, the visualization page shows an explicit placeholder.
 
 ## Requirements
@@ -19,36 +21,20 @@ See [IMPLEMENTATION_PLAN.md](./IMPLEMENTATION_PLAN.md) for phase status, validat
 - Windows 10/11
 - Python 3.11
 - Node.js LTS and npm for the React frontend
-- For training/inference: compatible PyTorch and MONAI installation (see below)
+- For training/inference: compatible PyTorch installation (see below)
 - For full medical image utilities: dependencies in `backend/requirements.txt`
 
-Node.js/npm were not available on PATH when this workspace was inspected. Install the official Node.js LTS release from [nodejs.org](https://nodejs.org/en/download), restart VS Code, then verify:
-
-```powershell
-node --version
-npm --version
-```
-
-Do not delete or recreate an existing Python virtual environment to install Node.js.
+Verify the installed tools with `node --version` and `npm --version`. Do not delete or recreate an existing Python virtual environment to install Node.js.
 
 ## Run locally
 
-From the project directory:
+From the project directory. These commands use the workspace-level virtual environment one directory above this project:
 
 ### Backend
 
 ```powershell
-cd backend
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
-uvicorn app.main:app --reload
-```
-
-If PowerShell blocks activation, use this in the same terminal:
-
-```powershell
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
-.\.venv\Scripts\Activate.ps1
+..\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt -r backend\requirements-ml.txt
+..\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --reload --host 127.0.0.1 --port 8000
 ```
 
 Backend: <http://127.0.0.1:8000>  
@@ -66,10 +52,50 @@ npm run dev
 
 The Vite frontend defaults to <http://localhost:5173>. To use a different backend, set `VITE_API_URL` in the project-root `.env` (see `.env.example`).
 
+## Dataset preparation and model training
+
+The prepared training set is written to the ignored `data/processed/training_dataset/` directory. When the source contains DICOM, preparation pairs RTSTRUCT `TV` contours with the exact MRI series and SOP instances they reference, validates the series geometry, and writes anonymized NIfTI image/label pairs. It does not derive labels from MRI appearance. Paired NIfTI files with matching affine geometry and binary `{0, 1}` labels are also supported by the training scripts.
+
+Install the optional ML dependencies in the Python environment used by the backend:
+
+```powershell
+..\.venv\Scripts\python.exe -m pip install -r backend\requirements-ml.txt
+```
+
+Prepare data from the project root:
+
+```powershell
+..\.venv\Scripts\python.exe backend\scripts\prepare_dataset.py --input data\raw
+```
+
+The same operation is available from **Model Performance → Prepare labeled dataset**. It reports rejected annotations and geometry mismatches; no source DICOM is edited. Review the saved patient splits and annotations before using them. The available RTSTRUCT labels are not independently confirmed clinical ground truth.
+
+Start training from the project root:
+
+```powershell
+..\.venv\Scripts\python.exe backend\scripts\train_model.py --epochs 50 --batch-size 1 --learning-rate 0.001 --device auto
+```
+
+Training saves `backend/models/best_model.pt`, `latest_model.pt`, and JSON/CSV epoch history only after actual optimization. Select `auto`, `cpu`, or `cuda`; requesting unavailable CUDA fails explicitly. The UI can also start training and display live epoch/loss/validation-patch metrics. Validation patch scores are not held-out test metrics.
+
+After training, evaluate the held-out patient groups separately:
+
+```powershell
+..\.venv\Scripts\python.exe backend\scripts\evaluate_model.py
+```
+
+Only this evaluation writes held-out full-volume Dice, IoU, and HD95 results for the performance dashboard. A synthetically generated MRI without a corresponding labeled volume is inference-only and must never be treated as a training example.
+
 ## API
 
 - `GET /api/health`
 - `GET /api/scans`
+- `DELETE /api/scans/{scan_id}` — removes one scan record, its upload, and scan-prefixed generated artifacts
+- `DELETE /api/scans/bulk` — accepts `{"scan_ids": ["<uuid>", ...]}` and returns per-scan deletion results (up to 100 IDs)
+- `GET /api/dataset/status`
+- `POST /api/dataset/prepare` — starts local DICOM RTSTRUCT-to-NIfTI preparation in the background
+- `GET /api/training/status`
+- `POST /api/training/start` — starts patient-split 3D U-Net training in the background
 - `POST /api/upload` — multipart field `file`
 - `GET /api/analyze/{scan_id}` — `POST` remains supported for compatibility
 - `GET /api/scans/{scan_id}/slice?axis=axial&index=0`
@@ -81,6 +107,8 @@ The Vite frontend defaults to <http://localhost:5173>. To use a different backen
 
 When there is no checkpoint, analysis returns: **“Model not trained yet — please prepare dataset and train the model.”** A checkpoint on disk is not considered a completed scan segmentation; the scan status changes only after inference and mask persistence succeed.
 
+The **Manage Scans** page confirms individual or bulk deletion before making a request. Deletion is limited to the selected scan's UUID-named upload and UUID-prefixed files in `backend/predictions/`; artifacts referenced by another scan, symlinks, and files outside those locations are preserved. A scan with active inference cannot be deleted. Reports are generated in the response and 3D surfaces are generated on demand, so neither is currently persisted separately. Checkpoints, training histories, downloaded data, and prepared datasets are outside the deletion scope.
+
 ## TCIA dataset acquisition
 
 The file `data/manifest/Vestibular-Schwannoma-SEG-Feb-2021-manifest.tcia` is a TCIA download manifest, **not the MRI dataset**.
@@ -90,7 +118,7 @@ The file `data/manifest/Vestibular-Schwannoma-SEG-Feb-2021-manifest.tcia` is a T
 After downloading DICOM data, audit all `.dcm` headers without loading pixel arrays or changing source files:
 
 ```powershell
-py -3.11 backend\scripts\audit_dicom.py --input data\raw
+..\.venv\Scripts\python.exe backend\scripts\audit_dicom.py --input data\raw
 ```
 
 The audit writes `data/dataset_audit.json` and `data/dataset_audit.txt`. It reports MRI, DICOM SEG, RT Structure Set, and other SOP classes; groups records by hashed patient/case plus study and series UIDs; checks segmentation/structure-set references to MRI series and instances; and omits patient names, IDs, and original filenames. The generated audit files are gitignored because they contain DICOM UIDs.
@@ -99,42 +127,17 @@ The audit writes `data/dataset_audit.json` and `data/dataset_audit.txt`. It repo
 2. Open the `.tcia` manifest in NBIA Data Retriever.
 3. Download a small, manageable pilot subset first, following the collection's data-use terms.
 4. Choose `data/raw/` (or a subfolder) for the downloaded files. Keep the originals unchanged and do not commit patient data.
-5. From the project root, inventory the local download:
+5. From the project root, prepare the local download:
 
 ```powershell
-py -3.11 backend\scripts\prepare_dataset.py --input data\raw
+..\.venv\Scripts\python.exe backend\scripts\prepare_dataset.py --input data\raw
 ```
 
-The script writes `data/processed/dataset_summary.json`. If no download is present, it reports that state and prints the next steps. Subject keys in summaries are one-way hashes; no patient identifiers are emitted. Only unambiguous same-folder NIfTI image/mask names are paired. DICOM series and DICOM-SEG objects are inventoried, but DICOM-SEG conversion and pairing are intentionally not guessed.
+The script writes referenced `TV` RTSTRUCT annotations as geometry-validated NIfTI image/label pairs under `data/processed/training_dataset/`, and saves `data/processed/dataset_summary.json`. It reads source DICOM files without modifying them, emits hashed subject keys, and rejects unsupported or ambiguous annotations. Use `--skip-rtstruct-conversion` for inventory-only behavior.
 
-Review the summary, image-mask orientation, affine, dimensions, and spacing manually before training. The generated deterministic patient-level split groups all files by subject; individual slices are never split independently. Fewer than three paired subjects are kept in the training split, and training refuses to proceed without patient-level validation and test cohorts.
+Review the summary, image-mask orientation, affine, dimensions, spacing, and annotations before training. Splits are deterministic and patient-level; training refuses to proceed without separate train, validation, and held-out test groups. DICOM-SEG conversion is not implemented.
 
-## Train and evaluate
-
-The base backend environment intentionally does not install large ML packages. Install the optional requirements only in the existing backend environment when ready:
-
-```powershell
-cd backend
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements-ml.txt
-cd ..
-```
-
-Prepare data first, then train:
-
-```powershell
-py -3.11 backend\scripts\train_model.py --summary data\processed\dataset_summary.json --dataset-root data\raw --epochs 50
-```
-
-Training saves the best validation checkpoint and epoch log under `backend/models/`. Evaluate once on the held-out patient test split:
-
-```powershell
-py -3.11 backend\scripts\evaluate_model.py --summary data\processed\dataset_summary.json --dataset-root data\raw
-```
-
-Only this evaluation script writes `backend/models/evaluation.json`, which the dashboard uses for actual test Dice, IoU and HD95 where calculable. Keep checkpoints and evaluation artifacts local; they are gitignored.
-
-Inference currently supports a **3D NIfTI scan** and the saved NeuroVision MONAI checkpoint. DICOM uploads are viewable as individual images, but DICOM-series inference is not yet implemented. Use the AI Segmentation page after training to run NIfTI inference. Surface reconstruction requires the optional scikit-image package from `requirements-ml.txt`.
+Inference supports a **3D NIfTI scan** and a completed NeuroVision 3D U-Net checkpoint. DICOM uploads are viewable as individual images, but DICOM-series inference is not yet implemented. Use the AI Segmentation page after training to run NIfTI inference. Surface reconstruction requires the optional scikit-image package from `requirements-ml.txt`.
 
 ## Data and privacy
 
@@ -152,10 +155,8 @@ These paths are excluded from Git. Do not commit patient images, reports contain
 Run backend tests from the project root:
 
 ```powershell
-.\backend\.venv\Scripts\python.exe -m unittest discover -s backend\tests -v
+..\.venv\Scripts\python.exe -m unittest discover -s backend\tests -v
 ```
-
-After Node.js is installed:
 
 ```powershell
 cd frontend

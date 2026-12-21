@@ -5,14 +5,16 @@ import math
 import os
 import re
 import sqlite3
+import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
+from pydantic import BaseModel, Field
 
 from .services.database import (
     get_inference,
@@ -22,13 +24,41 @@ from .services.database import (
     list_scans,
     save_inference,
     save_scan,
+    set_scan_status,
 )
 from .services.imaging import inspect_file
+from .services.scan_deletion import (
+    ScanDeletionConflict,
+    ScanDeletionError,
+    delete_scan_files_and_record,
+)
+from .services.workflows import (
+    current_job,
+    dataset_status,
+    start_dataset_preparation,
+    start_training,
+)
+
+
+class TrainingRequest(BaseModel):
+    epochs: int = Field(default=50, ge=1, le=500)
+    batch_size: int = Field(default=1, ge=1, le=2)
+    learning_rate: float = Field(default=0.001, gt=0, le=0.1)
+    patch_size: tuple[int, int, int] = (128, 128, 32)
+    device: Literal["auto", "cpu", "cuda"] = "auto"
+
+
+class BulkDeleteRequest(BaseModel):
+    scan_ids: list[str] = Field(min_length=1, max_length=100)
+
 
 ROOT = Path(__file__).resolve().parents[2]
 BACKEND_DIR = ROOT / "backend"
 UPLOAD_DIR = BACKEND_DIR / "uploads"
+PREDICTION_DIR = BACKEND_DIR / "predictions"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+_scan_lifecycle_lock = threading.Lock()
+_active_inferences: set[str] = set()
 
 
 def _configured_path(name: str, default: Path) -> Path:
@@ -53,7 +83,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
     allow_credentials=False,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type"],
 )
 
@@ -71,10 +101,12 @@ def root() -> dict[str, str]:
 @app.get("/api/health")
 def health() -> dict[str, Any]:
     initialize_database(DATABASE_PATH)
+    from .ml.training import checkpoint_status
+
     return {
         "status": "ok",
         "service": "neurovision-api",
-        "model_ready": model_checkpoint().is_file(),
+        "model_ready": checkpoint_status(model_checkpoint())["model_ready"],
         "disclaimer": "Educational research prototype; not for clinical diagnosis.",
     }
 
@@ -83,6 +115,116 @@ def health() -> dict[str, Any]:
 def scans() -> dict[str, list[dict[str, Any]]]:
     initialize_database(DATABASE_PATH)
     return {"items": list_scans(DATABASE_PATH)}
+
+
+@app.delete("/api/scans/bulk")
+def delete_scans_bulk(request: BulkDeleteRequest) -> dict[str, Any]:
+    scan_ids = [_validated_scan_id(scan_id) for scan_id in request.scan_ids]
+    if len(scan_ids) != len(set(scan_ids)):
+        raise HTTPException(status_code=422, detail="Duplicate scan IDs are not allowed.")
+
+    deleted = []
+    failed = []
+    for scan_id in scan_ids:
+        try:
+            deleted.append(_delete_scan(scan_id))
+        except ScanDeletionError as exc:
+            failed.append({"scan_id": scan_id, "status_code": exc.status_code, "detail": str(exc)})
+        except sqlite3.Error as exc:
+            failed.append({
+                "scan_id": scan_id,
+                "status_code": 500,
+                "detail": "The scan record could not be removed because of a database error.",
+            })
+        except OSError as exc:
+            failed.append({
+                "scan_id": scan_id,
+                "status_code": 500,
+                "detail": "Scan files could not be safely moved or removed; the scan record was preserved.",
+            })
+    return {
+        "deleted": deleted,
+        "failed": failed,
+        "deleted_count": len(deleted),
+        "failed_count": len(failed),
+    }
+
+
+@app.delete("/api/scans/{scan_id}")
+def delete_scan(scan_id: str) -> dict[str, Any]:
+    scan_id = _validated_scan_id(scan_id)
+    try:
+        return _delete_scan(scan_id)
+    except ScanDeletionError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    except sqlite3.Error as exc:
+        raise HTTPException(
+            status_code=500,
+            detail="The scan record could not be removed because of a database error.",
+        ) from exc
+    except OSError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail="Scan files could not be safely moved or removed; the scan record was preserved.",
+        ) from exc
+
+
+@app.get("/api/dataset/status")
+def dataset_readiness() -> dict[str, Any]:
+    return dataset_status(ROOT / "data" / "processed" / "training_dataset")
+
+
+@app.post("/api/dataset/prepare", status_code=202)
+def prepare_training_dataset() -> dict[str, Any]:
+    try:
+        return start_dataset_preparation(
+            ROOT / "data" / "raw",
+            ROOT / "data" / "processed" / "training_dataset",
+            ROOT / "data" / "processed" / "dataset_summary.json",
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.get("/api/training/status")
+def training_status() -> dict[str, Any]:
+    from .ml.training import checkpoint_status
+
+    return {
+        "job": current_job(),
+        "model": checkpoint_status(model_checkpoint()),
+    }
+
+
+@app.post("/api/training/start", status_code=202)
+def start_model_training(request: TrainingRequest) -> dict[str, Any]:
+    if any(size < 8 or size > 256 or size % 8 for size in request.patch_size):
+        raise HTTPException(
+            status_code=422,
+            detail="Each patch dimension must be between 8 and 256 voxels and divisible by 8.",
+        )
+    readiness = dataset_status(ROOT / "data" / "processed" / "training_dataset")
+    if not readiness["ready_for_training"]:
+        raise HTTPException(
+            status_code=409,
+            detail="Prepare at least three geometry-validated patient groups with train, validation, and test splits before training.",
+        )
+    try:
+        return start_training(
+            ROOT / "data" / "processed" / "training_dataset",
+            model_checkpoint().parent,
+            epochs=request.epochs,
+            batch_size=request.batch_size,
+            learning_rate=request.learning_rate,
+            patch_size=request.patch_size,
+            device_preference=request.device,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @app.post("/api/upload", status_code=201)
@@ -141,32 +283,37 @@ async def upload_scan(file: UploadFile = File(...)) -> dict[str, Any]:
 @app.get("/api/analyze/{scan_id}")
 @app.post("/api/analyze/{scan_id}")
 def analyze(scan_id: str) -> dict[str, Any]:
-    scan = get_scan(DATABASE_PATH, scan_id)
-    if scan is None:
-        raise HTTPException(status_code=404, detail="Scan not found.")
-    if not model_checkpoint().is_file():
-        return {
-            "scan_id": scan_id,
-            "status": "model_not_trained",
-            "model_status": "not_trained",
-            "message": "Model not trained yet — please prepare dataset and train the model.",
-            "metrics": None,
-            "prediction": None,
-        }
-    if not scan["filename"].lower().endswith((".nii", ".nii.gz")):
-        return {
-            "scan_id": scan_id,
-            "status": "inference_not_supported_for_format",
-            "model_status": "checkpoint_available",
-            "message": "Current inference supports 3D NIfTI scans only. No segmentation was generated.",
-            "metrics": None,
-            "prediction": None,
-        }
+    with _scan_lifecycle_lock:
+        scan = get_scan(DATABASE_PATH, scan_id)
+        if scan is None:
+            raise HTTPException(status_code=404, detail="Scan not found.")
+        if scan_id in _active_inferences:
+            raise HTTPException(status_code=409, detail="Inference is already running for this scan.")
+        _active_inferences.add(scan_id)
     try:
+        if not model_checkpoint().is_file():
+            return {
+                "scan_id": scan_id,
+                "status": "model_not_trained",
+                "model_status": "not_trained",
+                "message": "Model not trained yet — please prepare dataset and train the model.",
+                "metrics": None,
+                "prediction": None,
+            }
+        if not scan["filename"].lower().endswith((".nii", ".nii.gz")):
+            return {
+                "scan_id": scan_id,
+                "status": "inference_not_supported_for_format",
+                "model_status": "checkpoint_available",
+                "message": "Current inference supports 3D NIfTI scans only. No segmentation was generated.",
+                "metrics": None,
+                "prediction": None,
+            }
+        set_scan_status(DATABASE_PATH, scan_id, "processing", "inference_running")
         from .ml.inference import run_nifti_inference
 
         source = Path(get_scan_file_path(DATABASE_PATH, scan_id) or "")
-        output = BACKEND_DIR / "predictions" / f"{scan_id}_mask.nii.gz"
+        output = PREDICTION_DIR / f"{scan_id}_{uuid.uuid4().hex[:8]}_mask.nii.gz"
         inference = run_nifti_inference(source, model_checkpoint(), output)
         save_inference(
             DATABASE_PATH,
@@ -175,13 +322,20 @@ def analyze(scan_id: str) -> dict[str, Any]:
             datetime.now(timezone.utc).isoformat(),
         )
     except ImportError as exc:
-        raise HTTPException(status_code=503, detail="Inference requires the optional PyTorch and MONAI dependencies.") from exc
+        _mark_inference_failed(scan_id)
+        raise HTTPException(status_code=503, detail="Inference requires the optional PyTorch dependency.") from exc
     except ValueError as exc:
+        _mark_inference_failed(scan_id)
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except RuntimeError as exc:
+        _mark_inference_failed(scan_id)
         raise HTTPException(status_code=503, detail="The model could not run in this environment.") from exc
     except (OSError, sqlite3.Error) as exc:
+        _mark_inference_failed(scan_id)
         raise HTTPException(status_code=500, detail="Inference could not complete or be stored.") from exc
+    finally:
+        with _scan_lifecycle_lock:
+            _active_inferences.discard(scan_id)
     return {
         "scan_id": scan_id,
         "status": "segmented",
@@ -305,13 +459,12 @@ def segmentation_surface(scan_id: str) -> dict[str, Any]:
 @app.get("/api/models/status")
 def models_status() -> dict[str, Any]:
     checkpoint = model_checkpoint()
-    ready = checkpoint.is_file()
+    from .ml.training import checkpoint_status
+
+    status = checkpoint_status(checkpoint)
     return {
-        "model_ready": ready,
-        "checkpoint_present": ready,
-        "checkpoint_name": checkpoint.name if ready else None,
-        "status": "checkpoint_available" if ready else "not_trained",
-        "message": None if ready else "Model not trained yet — please prepare dataset and train the model.",
+        **status,
+        "checkpoint_present": checkpoint.is_file(),
     }
 
 
@@ -372,6 +525,43 @@ def report(scan_id: str) -> Response:
 
 def model_checkpoint() -> Path:
     return _configured_path("NEUROVISION_MODEL_CHECKPOINT", BACKEND_DIR / "models" / "best_model.pt")
+
+
+def _delete_scan(scan_id: str) -> dict[str, Any]:
+    with _scan_lifecycle_lock:
+        if scan_id in _active_inferences:
+            raise ScanDeletionConflict("This scan is currently undergoing inference and cannot be deleted.")
+        return delete_scan_files_and_record(
+            DATABASE_PATH,
+            UPLOAD_DIR,
+            PREDICTION_DIR,
+            scan_id,
+            protected_paths=(
+                model_checkpoint(),
+                BACKEND_DIR / "models" / "best_model.pt",
+                BACKEND_DIR / "models" / "latest_model.pt",
+                BACKEND_DIR / "models" / "training_history.json",
+                BACKEND_DIR / "models" / "training_history.csv",
+                BACKEND_DIR / "models" / "evaluation.json",
+            ),
+        )
+
+
+def _validated_scan_id(scan_id: str) -> str:
+    try:
+        return str(uuid.UUID(scan_id))
+    except (ValueError, AttributeError) as exc:
+        raise HTTPException(status_code=422, detail="A valid scan ID is required.") from exc
+
+
+def _mark_inference_failed(scan_id: str) -> None:
+    try:
+        set_scan_status(DATABASE_PATH, scan_id, "failed", "inference_failed")
+    except sqlite3.Error as exc:
+        raise HTTPException(
+            status_code=500,
+            detail="Inference failed and its scan status could not be updated.",
+        ) from exc
 
 
 def _safe_suffix(filename: str) -> str:

@@ -1,12 +1,13 @@
 {
-  "architecture": "MONAI 2D U-Net",
-  "spatial_dims": 2,
+  "architecture": "NeuroVision native 3D U-Net",
+  "spatial_dims": 3,
   "input_channels": 1,
   "output_classes": 2,
-  "input_size": [256, 256],
-  "channels": [16, 32, 64, 128],
-  "strides": [2, 2, 2],
-  "loss": ["DiceLoss", "CrossEntropyLoss"],
+  "patch_size": [128, 128, 32],
+  "channels": [8, 16, 32, 64],
+  "loss": ["soft Dice", "CrossEntropy"],
   "checkpoint_path": "backend/models/best_model.pt",
-  "normalization": "1st-99th percentile per volume, clipped to [0, 1]"
+  "normalization": "1st-99th percentile per volume, clipped to [0, 1]",
+  "label_values": [0, 1],
+  "training_device": "CUDA when available, otherwise CPU"
 }

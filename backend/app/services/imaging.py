@@ -161,6 +161,8 @@ def load_nifti_volume(path: Path) -> tuple[Any, dict[str, Any]]:
     data = np.asarray(image.dataobj, dtype=np.float32)
     if data.ndim != 3:
         raise ValueError("Only 3D NIfTI volumes are supported for image processing.")
+    if not np.isfinite(data).all():
+        raise ValueError("NIfTI image contains non-finite voxel values.")
     if not _is_valid_affine(image.affine):
         raise ValueError("NIfTI image has invalid orientation geometry.")
     spacing = nifti_spacing_mm(image)

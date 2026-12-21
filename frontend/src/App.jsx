@@ -3,7 +3,7 @@ import {
   Activity, AlertTriangle, ArrowUpRight, Box, BrainCircuit, ChartNoAxesCombined,
   Check, ChevronDown, Clock3, CloudUpload, Database, Download, FileImage,
   FileText, Gauge, History, LayoutDashboard, Menu, Microscope, RefreshCw,
-  ScanLine, ShieldCheck, Sparkles, UploadCloud, X
+  ScanLine, ShieldCheck, Sparkles, Trash2, UploadCloud, X
 } from "lucide-react";
 import {
   Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis
@@ -20,6 +20,7 @@ const navigation = [
   ["3D Tumour Visualization", Box],
   ["Tumour Analysis", Activity],
   ["Scan History", History],
+  ["Manage Scans", Trash2],
   ["Model Performance", ChartNoAxesCombined],
   ["Reports", FileText],
   ["About Project", Microscope],
@@ -31,7 +32,13 @@ function App() {
   const [scans, setScans] = useState([]);
   const [model, setModel] = useState(null);
   const [metrics, setMetrics] = useState(null);
+  const [dataset, setDataset] = useState(null);
+  const [trainingJob, setTrainingJob] = useState(null);
+  const [trainingConfig, setTrainingConfig] = useState({ epochs: 50, batch_size: 1, learning_rate: 0.001, device: "auto" });
   const [selectedId, setSelectedId] = useState("");
+  const [selectedScanIds, setSelectedScanIds] = useState([]);
+  const [deleteDialog, setDeleteDialog] = useState(null);
+  const [deleting, setDeleting] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState(null);
@@ -49,22 +56,29 @@ function App() {
       const healthResponse = await fetch(`${API}/api/health`);
       if (!healthResponse.ok) throw new Error("The backend health check failed.");
       reachedBackend = true;
-      const [scansResponse, modelResponse, metricsResponse] = await Promise.all([
+      const [scansResponse, modelResponse, metricsResponse, datasetResponse, trainingResponse] = await Promise.all([
         fetch(`${API}/api/scans`),
         fetch(`${API}/api/models/status`),
         fetch(`${API}/api/metrics`),
+        fetch(`${API}/api/dataset/status`),
+        fetch(`${API}/api/training/status`),
       ]);
-      if (![scansResponse, modelResponse, metricsResponse].every((response) => response.ok)) {
+      if (![scansResponse, modelResponse, metricsResponse, datasetResponse, trainingResponse].every((response) => response.ok)) {
         throw new Error("The backend returned an error while refreshing workspace data.");
       }
-      const [scanData, modelData, metricData] = await Promise.all([
-        scansResponse.json(), modelResponse.json(), metricsResponse.json(),
+      const [scanData, modelData, metricData, datasetData, trainingData] = await Promise.all([
+        scansResponse.json(), modelResponse.json(), metricsResponse.json(), datasetResponse.json(), trainingResponse.json(),
       ]);
+      const refreshedScans = scanData.items || [];
+      const refreshedIds = new Set(refreshedScans.map((scan) => scan.id));
       setApiOnline(true);
-      setScans(scanData.items || []);
+      setScans(refreshedScans);
       setModel(modelData);
       setMetrics(metricData);
-      setSelectedId((previous) => previous || scanData.items?.[0]?.id || "");
+      setDataset(datasetData);
+      setTrainingJob(trainingData.job);
+      setSelectedId((previous) => refreshedIds.has(previous) ? previous : refreshedScans[0]?.id || "");
+      setSelectedScanIds((previous) => previous.filter((id) => refreshedIds.has(id)));
     } catch (error) {
       setApiOnline(reachedBackend);
       setNotice({ type: "error", text: error.message || (reachedBackend ? "Workspace data could not be refreshed." : "Backend is offline. Start FastAPI and refresh.") });
@@ -73,9 +87,10 @@ function App() {
 
   useEffect(() => {
     refresh();
-    const timer = window.setInterval(refresh, 15000);
+    const activeJob = ["queued", "running"].includes(trainingJob?.status);
+    const timer = window.setInterval(refresh, activeJob ? 3000 : 15000);
     return () => window.clearInterval(timer);
-  }, [refresh]);
+  }, [refresh, trainingJob?.status]);
 
   useEffect(() => {
     let activeUrl = "";
@@ -147,7 +162,7 @@ function App() {
   }
 
   async function analyze() {
-    if (!selected) return;
+    if (!selected || !model?.model_ready) return;
     setBusy(true);
     try {
       const response = await fetch(`${API}/api/analyze/${selected.id}`);
@@ -157,6 +172,42 @@ function App() {
       await refresh();
     } catch (error) {
       announce(error.message || "Analysis could not reach the backend.", "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function prepareDataset() {
+    setBusy(true);
+    try {
+      const response = await fetch(`${API}/api/dataset/prepare`, { method: "POST" });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || "Dataset preparation could not start.");
+      setTrainingJob(data);
+      announce("Dataset preparation started. Progress will update here.", "info");
+      await refresh();
+    } catch (error) {
+      announce(error.message || "Dataset preparation failed.", "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function startTraining() {
+    setBusy(true);
+    try {
+      const response = await fetch(`${API}/api/training/start`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(trainingConfig),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || "Training could not start.");
+      setTrainingJob(data);
+      announce("3D model training started on the local backend.", "info");
+      await refresh();
+    } catch (error) {
+      announce(error.message || "Training could not start.", "error");
     } finally {
       setBusy(false);
     }
@@ -185,6 +236,50 @@ function App() {
     }
   }
 
+  function requestDelete(scan) {
+    const ids = scan ? [scan.id] : selectedScanIds;
+    if (ids.length) setDeleteDialog({ ids, scan, bulk: !scan });
+  }
+
+  async function confirmDelete() {
+    if (!deleteDialog || deleting) return;
+    setDeleting(true);
+    try {
+      const isBulk = deleteDialog.bulk;
+      const response = await fetch(
+        isBulk ? `${API}/api/scans/bulk` : `${API}/api/scans/${deleteDialog.ids[0]}`,
+        isBulk ? {
+          method: "DELETE",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ scan_ids: deleteDialog.ids }),
+        } : { method: "DELETE" },
+      );
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.detail || "Scan deletion failed.");
+
+      const deletedIds = isBulk ? result.deleted.map((item) => item.scan_id) : [result.scan_id];
+      setSelectedScanIds((previous) => previous.filter((id) => !deletedIds.includes(id)));
+      setDeleteDialog(null);
+      await refresh();
+
+      const failures = isBulk ? result.failed : [];
+      if (failures.length) {
+        announce(`${deletedIds.length} scan${deletedIds.length === 1 ? "" : "s"} deleted; ${failures.length} could not be deleted. ${failures[0].detail}`, "error");
+      } else {
+        const warnings = (isBulk ? result.deleted : [result]).flatMap((item) => item.cleanup_warnings || []);
+        announce(
+          `${deletedIds.length === 1 ? "Scan" : `${deletedIds.length} scans`} deleted${warnings.length ? `; ${warnings.length} file cleanup warning${warnings.length === 1 ? "" : "s"} need attention` : ""}.`,
+          warnings.length ? "error" : "success",
+        );
+      }
+    } catch (error) {
+      setDeleteDialog(null);
+      announce(error.message || "Scan deletion failed. No success was reported.", "error");
+    } finally {
+      setDeleting(false);
+    }
+  }
+
   function navigate(label) {
     setActive(label);
     setMobileNav(false);
@@ -199,6 +294,7 @@ function App() {
     "3D Tumour Visualization": "3D Tumour Visualization",
     "Tumour Analysis": "Tumour Analysis",
     "Scan History": "Scan History",
+    "Manage Scans": "Manage Scans",
     "Model Performance": "Model Performance",
     Reports: "Research Reports",
     "About Project": "About NeuroVision AI",
@@ -271,12 +367,21 @@ function App() {
           {active === "MRI Scan Upload" && <UploadPage uploading={uploading} onChoose={() => inputRef.current?.click()} />}
           {active === "MRI Viewer" && <ViewerPage scan={selected} scans={scans} imageUrl={sliceUrl} axis={sliceAxis} index={sliceIndex}
             onSelect={setSelectedId} onAxis={setSliceAxis} onIndex={setSliceIndex} />}
-          {active === "AI Segmentation" && <SegmentationPage scan={selected} busy={busy} onAnalyze={analyze} />}
+          {active === "AI Segmentation" && <SegmentationPage scan={selected} model={model} busy={busy} onAnalyze={analyze} />}
           {active === "3D Tumour Visualization" && <VisualizationPage scan={selected} imageUrl={sliceUrl} axis={sliceAxis} index={sliceIndex}
             onAxis={setSliceAxis} onIndex={setSliceIndex} />}
           {active === "Tumour Analysis" && <AnalysisPage scan={selected} />}
           {active === "Scan History" && <HistoryPage scans={scans} onSelect={(scan) => { setSelectedId(scan.id); navigate("MRI Viewer"); }} />}
-          {active === "Model Performance" && <PerformancePage model={model} metrics={metrics} />}
+          {active === "Manage Scans" && <ManageScansPage
+            scans={scans} selectedIds={selectedScanIds} deleting={deleting} fmtSize={fmtSize}
+            onSelect={(scan) => { setSelectedId(scan.id); navigate("MRI Viewer"); }}
+            onSelectIds={setSelectedScanIds} onDelete={requestDelete}
+          />}
+          {active === "Model Performance" && <PerformancePage
+            model={model} metrics={metrics} dataset={dataset} job={trainingJob} busy={busy}
+            config={trainingConfig} onConfig={setTrainingConfig}
+            onPrepare={prepareDataset} onTrain={startTraining}
+          />}
           {active === "Reports" && <ReportsPage scan={selected} scans={scans} busy={busy} onSelect={setSelectedId} onDownload={downloadReport} />}
           {active === "About Project" && <AboutPage />}
 
@@ -284,6 +389,10 @@ function App() {
           <footer>NEUROVISION AI <span>EDUCATIONAL MRI RESEARCH WORKSPACE</span><span>v0.2.0</span></footer>
         </div>
       </main>
+      {deleteDialog && <DeleteConfirmationModal
+        dialog={deleteDialog} scans={scans} deleting={deleting}
+        onCancel={() => !deleting && setDeleteDialog(null)} onConfirm={confirmDelete}
+      />}
     </div>
   );
 }
@@ -375,11 +484,12 @@ function ViewerPage({ scan, scans, imageUrl, axis, index, onSelect, onAxis, onIn
   </section>;
 }
 
-function SegmentationPage({ scan, busy, onAnalyze }) {
+function SegmentationPage({ scan, model, busy, onAnalyze }) {
+  const completed = scan?.status === "segmented";
   return <section className="panel workflow-panel">
     <div className="panel-head"><div><h3>Inference status</h3><p>Only completed checkpoint inference is marked as segmented.</p></div><BrainCircuit size={19} className="muted-icon" /></div>
-    <div className="model-state"><div className="state-indicator">{scan?.status === "segmented" ? <Check /> : <AlertTriangle />}</div><div><b>{scan?.status === "segmented" ? "Inference completed" : "Model not trained yet"}</b><p>{scan?.status === "segmented" ? "A prediction was generated by the configured model checkpoint." : "Model not trained yet — please prepare dataset and train the model."}</p></div></div>
-    {scan ? <div className="panel-actions"><span>Selected scan: <b>{scan.filename}</b></span><button className="primary-btn" disabled={busy} onClick={onAnalyze}><BrainCircuit size={16} />{busy ? "Running inference…" : "Run inference"}</button></div> : <EmptyState title="No scan selected" text="Upload a scan before requesting inference." />}
+    <div className="model-state"><div className="state-indicator">{completed ? <Check /> : <AlertTriangle />}</div><div><b>{completed ? "Inference completed" : model?.model_ready ? "Ready for inference" : "Model not trained yet"}</b><p>{completed ? "A prediction was generated and saved as a NIfTI mask." : model?.model_ready ? "The trained 3D checkpoint is compatible with this viewer." : model?.message || "Prepare labeled data and complete model training first."}</p></div></div>
+    {scan ? <div className="panel-actions"><span>Selected scan: <b>{scan.filename}</b></span><button className="primary-btn" disabled={busy || !model?.model_ready} onClick={onAnalyze}><BrainCircuit size={16} />{busy ? "Running inference…" : completed ? "Run inference again" : "Run inference"}</button></div> : <EmptyState title="No scan selected" text="Upload a scan before requesting inference." />}
     <p className="support-note">A scan is never marked segmented until model inference returns successfully and a mask file is saved. A checkpoint alone is not evidence that inference ran.</p>
   </section>;
 }
@@ -515,16 +625,134 @@ function HistoryPage({ scans, onSelect }) {
   </section>;
 }
 
-function PerformancePage({ model, metrics }) {
-  return <section className="panel workflow-panel">
-    <div className="panel-head"><div><h3>Model readiness & evaluation</h3><p>Evaluation metrics appear only after a real held-out test run.</p></div><Gauge size={18} className="muted-icon" /></div>
-    <div className="model-state"><div className="state-indicator">{model?.model_ready ? <Check /> : <AlertTriangle />}</div><div><b>{model?.model_ready ? "Checkpoint detected" : "Model not trained yet"}</b><p>{model?.message || "Model not trained yet — please prepare dataset and train the model."}</p></div></div>
-    {metrics?.available ? <div className="stat-grid analysis-stats">
-      <Stat icon={Gauge} label="Test Dice" value={metrics.metrics?.dice?.toFixed(4) ?? "—"} note={`${metrics.evaluated_subjects} held-out test subjects`} tone="cyan" />
-      <Stat icon={ChartNoAxesCombined} label="Test IoU" value={metrics.metrics?.iou?.toFixed(4) ?? "—"} note="Held-out test subjects" tone="violet" />
-      <Stat icon={Activity} label="HD95" value={metrics.metrics?.hd95_mm == null ? "N/A" : `${metrics.metrics.hd95_mm.toFixed(2)} mm`} note="Not defined when surfaces are empty" tone="amber" />
-    </div> : <div className="placeholder-card compact"><b>No evaluation results available</b><p>Dice, IoU and HD95 are intentionally omitted until evaluation runs against held-out patients.</p></div>}
+function ManageScansPage({ scans, selectedIds, deleting, fmtSize, onSelect, onSelectIds, onDelete }) {
+  const allSelected = scans.length > 0 && selectedIds.length === scans.length;
+  const selected = new Set(selectedIds);
+  return <section className="panel table-panel manage-scans-panel">
+    <div className="panel-head"><div><h3>Local scan library</h3><p>Review scan metadata and remove selected uploads with their scan-specific inference files.</p></div><Database size={18} className="muted-icon" /></div>
+    <div className="manage-toolbar">
+      <label className="select-all-control"><input type="checkbox" checked={allSelected} disabled={!scans.length || deleting}
+        onChange={(event) => onSelectIds(event.target.checked ? scans.map((scan) => scan.id) : [])} /> Select all</label>
+      <span>{selectedIds.length} selected</span>
+      <button className="danger-btn" disabled={!selectedIds.length || deleting} onClick={() => onDelete(null)}>
+        <Trash2 size={15} /> Delete selected
+      </button>
+    </div>
+    {scans.length ? <div className="table-scroll"><table className="manage-scans-table">
+      <thead><tr><th aria-label="Select scan" /><th>SCAN</th><th>SCAN ID</th><th>UPLOAD DATE</th><th>DIMENSIONS</th><th>FILE SIZE</th><th>STATUS</th><th>MODEL INFERENCE</th><th>ACTIONS</th></tr></thead>
+      <tbody>{scans.map((scan) => {
+        const status = ["uploaded", "processing", "segmented", "failed"].includes(scan.status) ? scan.status : "uploaded";
+        const inferenceStatus = scan.status === "segmented" || scan.model_status === "inference_completed" ? "Complete"
+          : scan.status === "processing" || scan.model_status === "inference_running" ? "Processing"
+            : scan.status === "failed" || scan.model_status === "inference_failed" ? "Failed"
+              : scan.model_status === "not_trained" ? "Not run" : "Pending";
+        return <tr key={scan.id} onClick={() => onSelect(scan)}>
+          <td><input aria-label={`Select ${scan.filename}`} type="checkbox" checked={selected.has(scan.id)} disabled={deleting}
+            onClick={(event) => event.stopPropagation()} onChange={(event) => onSelectIds(event.target.checked
+              ? [...selectedIds, scan.id] : selectedIds.filter((id) => id !== scan.id))} /></td>
+          <td><div className="file-cell"><div className="file-icon"><FileImage size={16} /></div><div><b>{scan.filename}</b><small>{scan.metadata?.format || "MRI file"}</small></div></div></td>
+          <td><code className="scan-id">{scan.id}</code></td>
+          <td>{formatUploadDate(scan.created_at)}</td>
+          <td>{scan.metadata?.canonical_dimensions?.join(" × ") || scan.metadata?.dimensions?.join(" × ") || "Unavailable"}</td>
+          <td>{fmtSize(scan.size_bytes || 0)}</td>
+          <td><span className={`status-pill ${status === "segmented" ? "" : status === "failed" ? "failed" : "pending"}`}><i />{statusLabel(status)}</span></td>
+          <td><span className={`inference-status ${inferenceStatus.toLowerCase().replace(/\s/g, "-")}`}>{inferenceStatus}</span></td>
+          <td><button className="icon-btn delete-row-btn" disabled={deleting} aria-label={`Delete ${scan.filename}`}
+            onClick={(event) => { event.stopPropagation(); onDelete(scan); }}><Trash2 size={15} /></button></td>
+        </tr>;
+      })}</tbody>
+    </table></div> : <EmptyState title="No scans to manage" text="Uploaded MRI scans will appear here. Model checkpoints and training data are stored separately and are not affected by scan deletion." />}
+    <p className="manage-safety-note"><ShieldCheck size={14} /> Deletion only targets this scan’s original upload and scan-prefixed generated artifacts. Model checkpoints, training histories, and prepared datasets are kept separately.</p>
   </section>;
+}
+
+function DeleteConfirmationModal({ dialog, scans, deleting, onCancel, onConfirm }) {
+  const targets = scans.filter((scan) => dialog.ids.includes(scan.id));
+  useEffect(() => {
+    function onKeyDown(event) {
+      if (event.key === "Escape" && !deleting) onCancel();
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [deleting, onCancel]);
+
+  return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget && !deleting) onCancel(); }}>
+    <section className="delete-modal" role="alertdialog" aria-modal="true" aria-labelledby="delete-title" aria-describedby="delete-description">
+      <div className="delete-modal-icon"><Trash2 size={21} /></div>
+      <h2 id="delete-title">{dialog.bulk ? `Delete ${dialog.ids.length} selected scans?` : "Delete this scan?"}</h2>
+      <p id="delete-description">{dialog.bulk
+        ? `This permanently deletes ${dialog.ids.length} selected scan${dialog.ids.length === 1 ? "" : "s"}, their original uploads, and associated generated scan files.`
+        : <>This permanently deletes <b>{dialog.scan?.filename}</b>, its original MRI upload, and associated generated scan files.</>}</p>
+      {dialog.bulk && targets.length > 0 && <ul className="delete-file-list">{targets.slice(0, 4).map((scan) => <li key={scan.id}>{scan.filename}</li>)}{targets.length > 4 && <li>and {targets.length - 4} more</li>}</ul>}
+      <p className="delete-protection-note">Model checkpoints, training histories, and training datasets are not included.</p>
+      <div className="delete-modal-actions">
+        <button className="outline-btn" disabled={deleting} onClick={onCancel}>Cancel</button>
+        <button className="danger-btn" disabled={deleting} onClick={onConfirm}><Trash2 size={15} />{deleting ? "Deleting…" : "Delete permanently"}</button>
+      </div>
+    </section>
+  </div>;
+}
+
+function formatUploadDate(value) {
+  if (!value) return "Unavailable";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? "Unavailable" : date.toLocaleString();
+}
+
+function statusLabel(status) {
+  return status.charAt(0).toUpperCase() + status.slice(1);
+}
+
+function PerformancePage({ model, metrics, dataset, job, busy, config, onConfig, onPrepare, onTrain }) {
+  const activeJob = ["queued", "running"].includes(job?.status);
+  const epochProgress = job?.type === "training" && job.epochs ? job.epoch / job.epochs : job?.progress || 0;
+  return <>
+    <section className="panel workflow-panel">
+      <div className="panel-head"><div><h3>Dataset preparation</h3><p>Only referenced RTSTRUCT tumor contours or validated paired NIfTI labels are used.</p></div><Database size={18} className="muted-icon" /></div>
+      <div className="dataset-summary">
+        <InfoRow label="Dataset status" value={dataset?.status || "Checking"} />
+        <InfoRow label="Validated image-label volumes" value={dataset?.paired_volumes ?? 0} />
+        <InfoRow label="Patient groups" value={dataset?.patient_groups ?? 0} />
+        <InfoRow label="Train / validation / test groups" value={`${dataset?.train_patient_groups ?? 0} / ${dataset?.validation_patient_groups ?? 0} / ${dataset?.test_patient_groups ?? 0}`} />
+      </div>
+      <p className="support-note">{dataset?.message || "Inspecting local dataset status."} RTSTRUCT labels are genuine stored annotations, but clinical ground truth is not independently confirmed.</p>
+      <div className="panel-actions">
+        <span>Raw imaging and derived labels remain local; source DICOM files are read-only.</span>
+        <button className="outline-btn" disabled={busy || activeJob || dataset?.status === "ready"} onClick={onPrepare}>
+          {activeJob && job?.type === "dataset_preparation" ? "Preparing dataset…" : "Prepare labeled dataset"}
+        </button>
+      </div>
+    </section>
+
+    <section className="panel workflow-panel training-panel">
+      <div className="panel-head"><div><h3>3D U-Net training</h3><p>Patient-group split · 3D patches · Dice plus cross-entropy · local CPU/CUDA</p></div><BrainCircuit size={18} className="muted-icon" /></div>
+      <div className="model-state"><div className="state-indicator">{model?.model_ready ? <Check /> : <AlertTriangle />}</div><div><b>{model?.model_ready ? "Compatible 3D checkpoint available" : "No trained checkpoint available"}</b><p>{model?.message || (model?.model_ready ? `${model.trained_epochs} epochs completed; validation metrics are patch-based.` : "Prepare labeled data and run training to create a checkpoint.")}</p></div></div>
+      <div className="training-config">
+        <label>Epochs<input className="select-pill" type="number" min="1" max="500" value={config.epochs} onChange={(event) => onConfig({ ...config, epochs: Number(event.target.value) })} /></label>
+        <label>Batch size<input className="select-pill" type="number" min="1" max="2" value={config.batch_size} onChange={(event) => onConfig({ ...config, batch_size: Number(event.target.value) })} /></label>
+        <label>Learning rate<input className="select-pill" type="number" min="0.000001" max="0.1" step="0.0001" value={config.learning_rate} onChange={(event) => onConfig({ ...config, learning_rate: Number(event.target.value) })} /></label>
+        <label>Device<select className="select-pill" value={config.device} onChange={(event) => onConfig({ ...config, device: event.target.value })}><option value="auto">Auto (CUDA / CPU)</option><option value="cpu">CPU</option><option value="cuda">CUDA</option></select></label>
+      </div>
+      <div className="panel-actions">
+        <span>Training requires a prepared dataset with patient-separated train, validation, and test groups.</span>
+        <button className="primary-btn" disabled={busy || activeJob || !dataset?.ready_for_training} onClick={onTrain}>
+          {activeJob && job?.type === "training" ? "Training…" : "Start 3D training"}
+        </button>
+      </div>
+      {job && job.status !== "idle" && <div className="training-progress">
+        <div className="progress-heading"><b>{job.type === "training" ? `Training · epoch ${job.epoch || 0} / ${job.epochs || "—"}` : `Dataset preparation · ${job.stage || job.status}`}</b><span>{Math.round(epochProgress * 100)}%</span></div>
+        <div className="progress-track"><i style={{ width: `${Math.min(100, Math.max(0, epochProgress * 100))}%` }} /></div>
+        {job.type === "training" && job.epoch > 0 && <p>Train loss {Number(job.train_loss).toFixed(4)} · validation patch Dice {Number(job.validation_patch_dice).toFixed(4)} · IoU {Number(job.validation_patch_iou).toFixed(4)}</p>}
+        {job.error && <p className="training-error">{job.error}</p>}
+        {job.result?.best_checkpoint && <p>Best checkpoint: <code>{job.result.best_checkpoint}</code> · held-out test metrics not computed.</p>}
+      </div>}
+      {metrics?.available ? <div className="stat-grid analysis-stats">
+        <Stat icon={Gauge} label="Test Dice" value={metrics.metrics?.dice?.toFixed(4) ?? "—"} note={`${metrics.evaluated_subjects} held-out test subjects`} tone="cyan" />
+        <Stat icon={ChartNoAxesCombined} label="Test IoU" value={metrics.metrics?.iou?.toFixed(4) ?? "—"} note="Held-out test subjects" tone="violet" />
+        <Stat icon={Activity} label="HD95" value={metrics.metrics?.hd95_mm == null ? "N/A" : `${metrics.metrics.hd95_mm.toFixed(2)} mm`} note="Not defined when surfaces are empty" tone="amber" />
+      </div> : <div className="placeholder-card compact"><b>No held-out test results available</b><p>Validation patch scores are not test metrics. Use the evaluation command to run full-volume scoring on held-out patients.</p></div>}
+    </section>
+  </>;
 }
 
 function ReportsPage({ scan, scans, busy, onSelect, onDownload }) {

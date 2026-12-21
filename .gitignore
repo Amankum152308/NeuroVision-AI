@@ -34,3 +34,35 @@ data/
 backend/.venv/
 backend/venv/
 backend/**/__pycache__/
+backend/models/
+backend/predictions/
+backend/uploads/*
+!backend/uploads/.gitkeep
+
+# Dependencies and build output
+node_modules/
+dist/
+.venv/
+__pycache__/
+*.pyc
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Medical imaging data and model checkpoints
+*.nii
+*.nii.gz
+*.pt
+*.pth
+*.ckpt
+*.h5
+*.onnx
+
+# Local databases and generated files
+*.db
+*.sqlite
+*.sqlite3
+backend/uploads/
+backend/predictions/
